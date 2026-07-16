@@ -1,0 +1,411 @@
+import { useState, useEffect, useRef } from "react";
+
+const SPICES = [
+  { id: "haldi", emoji: "🟡", name: "हल्दी" },
+  { id: "mirch", emoji: "🌶️", name: "मिर्च" },
+  { id: "elaichi", emoji: "🫘", name: "इलायची" },
+  { id: "lehsun", emoji: "🧄", name: "लहसुन" },
+  { id: "pyaz", emoji: "🧅", name: "प्याज़" },
+  { id: "nimbu", emoji: "🍋", name: "नींबू" },
+  { id: "nariyal", emoji: "🥥", name: "नारियल" },
+  { id: "adrak", emoji: "🫚", name: "अदरक" },
+  { id: "dalchini", emoji: "🟤", name: "दालचीनी" },
+  { id: "kesar", emoji: "🧡", name: "केसर" },
+];
+
+const TOTAL_LEVELS = 500;
+const STORAGE_KEY = "ps-masala-progress";
+
+function pairsForLevel(level) {
+  return Math.min(3 + Math.floor((level - 1) / 25), 15);
+}
+
+function buildDeck(level) {
+  const pairs = pairsForLevel(level);
+  const chosen = [];
+  for (let i = 0; i < pairs; i++) chosen.push(SPICES[i % SPICES.length]);
+  const deck = [...chosen, ...chosen]
+    .map((s, i) => ({ ...s, key: `${s.id}-${i}-${level}` }))
+    .sort(() => Math.random() - 0.5);
+  return deck;
+}
+
+function useSoundEngine() {
+  const ctxRef = useRef(null);
+
+  function getCtx() {
+    if (!ctxRef.current) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctxRef.current = new AC();
+    }
+    if (ctxRef.current.state === "suspended") ctxRef.current.resume();
+    return ctxRef.current;
+  }
+
+  function tone({ freq, duration = 0.15, type = "sine", delay = 0, gain = 0.18, glideTo = null }) {
+    const ctx = getCtx();
+    const osc = ctx.createOscillator();
+    const gainNode = ctx.createGain();
+    osc.type = type;
+    const start = ctx.currentTime + delay;
+    osc.frequency.setValueAtTime(freq, start);
+    if (glideTo) osc.frequency.exponentialRampToValueAtTime(glideTo, start + duration);
+    gainNode.gain.setValueAtTime(0, start);
+    gainNode.gain.linearRampToValueAtTime(gain, start + 0.01);
+    gainNode.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    osc.connect(gainNode).connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + duration + 0.02);
+  }
+
+  return {
+    flip: () => tone({ freq: 420, duration: 0.09, type: "triangle", gain: 0.14 }),
+    match: () => {
+      tone({ freq: 523.25, duration: 0.14, type: "sine", gain: 0.2 });
+      tone({ freq: 659.25, duration: 0.18, type: "sine", delay: 0.09, gain: 0.2 });
+      tone({ freq: 783.99, duration: 0.22, type: "sine", delay: 0.18, gain: 0.2 });
+    },
+    mismatch: () => tone({ freq: 200, duration: 0.22, type: "sawtooth", gain: 0.12, glideTo: 110 }),
+    win: () => {
+      const notes = [523.25, 587.33, 659.25, 783.99, 987.77];
+      notes.forEach((f, i) => tone({ freq: f, duration: 0.25, type: "sine", delay: i * 0.11, gain: 0.2 }));
+    },
+    click: () => tone({ freq: 300, duration: 0.06, type: "square", gain: 0.08 }),
+  };
+}
+
+export default function PSMasalaMemory() {
+  const [screen, setScreen] = useState("levels");
+  const [level, setLevel] = useState(1);
+  const [unlockedLevel, setUnlockedLevel] = useState(1);
+  const [completed, setCompleted] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+
+  const [deck, setDeck] = useState(() => buildDeck(1));
+  const [flipped, setFlipped] = useState([]);
+  const [matched, setMatched] = useState([]);
+  const [moves, setMoves] = useState(0);
+  const [seconds, setSeconds] = useState(0);
+  const [running, setRunning] = useState(false);
+  const lockRef = useRef(false);
+  const sound = useSoundEngine();
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get(STORAGE_KEY, false);
+        if (res && res.value) {
+          const data = JSON.parse(res.value);
+          setUnlockedLevel(data.unlockedLevel || 1);
+          setCompleted(data.completed || []);
+        }
+      } catch (e) {
+        // no saved progress yet
+      } finally {
+        setLoaded(true);
+      }
+    })();
+  }, []);
+
+  async function saveProgress(nextUnlocked, nextCompleted) {
+    try {
+      await window.storage.set(
+        STORAGE_KEY,
+        JSON.stringify({ unlockedLevel: nextUnlocked, completed: nextCompleted }),
+        false
+      );
+    } catch (e) {
+      // saving failed silently; game still works this session
+    }
+  }
+
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+
+  useEffect(() => {
+    if (deck.length > 0 && matched.length === deck.length) {
+      setRunning(false);
+      sound.win();
+      setCompleted((prev) => {
+        const next = prev.includes(level) ? prev : [...prev, level];
+        const nextUnlocked = Math.max(unlockedLevel, Math.min(level + 1, TOTAL_LEVELS));
+        setUnlockedLevel(nextUnlocked);
+        saveProgress(nextUnlocked, next);
+        return next;
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matched, deck.length]);
+
+  function startLevel(lv) {
+    sound.click();
+    setLevel(lv);
+    setDeck(buildDeck(lv));
+    setFlipped([]);
+    setMatched([]);
+    setMoves(0);
+    setSeconds(0);
+    setRunning(false);
+    lockRef.current = false;
+    setScreen("play");
+  }
+
+  function handleFlip(idx) {
+    if (lockRef.current) return;
+    if (flipped.includes(idx) || matched.includes(idx)) return;
+    if (!running) setRunning(true);
+
+    sound.flip();
+    const next = [...flipped, idx];
+    setFlipped(next);
+
+    if (next.length === 2) {
+      lockRef.current = true;
+      setMoves((m) => m + 1);
+      const [a, b] = next;
+      if (deck[a].id === deck[b].id) {
+        setTimeout(() => {
+          sound.match();
+          setMatched((m) => [...m, a, b]);
+          setFlipped([]);
+          lockRef.current = false;
+        }, 450);
+      } else {
+        setTimeout(() => {
+          sound.mismatch();
+          setFlipped([]);
+          lockRef.current = false;
+        }, 800);
+      }
+    }
+  }
+
+  function replayLevel() {
+    startLevel(level);
+  }
+
+  function goToLevels() {
+    sound.click();
+    setScreen("levels");
+  }
+
+  async function resetProgress() {
+    setUnlockedLevel(1);
+    setCompleted([]);
+    await saveProgress(1, []);
+  }
+
+  const won = deck.length > 0 && matched.length === deck.length;
+  const fmtTime = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const totalCards = deck.length;
+  const columns = Math.max(3, Math.min(6, Math.round(Math.sqrt(totalCards))));
+
+  const pageStyle = {
+    background: "radial-gradient(circle at 50% 0%, #3a2214 0%, #23140b 60%, #180d06 100%)",
+    fontFamily: "'Trebuchet MS', 'Noto Sans Devanagari', sans-serif",
+  };
+
+  if (!loaded) {
+    return (
+      <div className="min-h-screen w-full flex items-center justify-center" style={pageStyle}>
+        <div className="text-lg" style={{ color: "#C9A97E" }}>लोड हो रहा है…</div>
+      </div>
+    );
+  }
+
+  if (screen === "levels") {
+    return (
+      <div className="min-h-screen w-full flex flex-col items-center py-8 px-4" style={pageStyle}>
+        <div className="text-center mb-6">
+          <div
+            className="inline-block px-3 py-1 mb-2 text-[11px] tracking-[0.3em] uppercase rounded-full"
+            style={{ color: "#D4A017", border: "1px solid #5B4227", background: "rgba(212,160,23,0.08)" }}
+          >
+            500 दब्बे · Memory Match
+          </div>
+          <h1
+            className="text-6xl font-bold tracking-tight"
+            style={{ color: "#F4EBD9", textShadow: "0 2px 0 #6b3a1a" }}
+          >
+            PS Masala Memory
+          </h1>
+          <p className="mt-2 text-base" style={{ color: "#C9A97E" }}>
+            लेवल चुनो और मसाले पहचानो · {completed.length}/{TOTAL_LEVELS} पूरे
+          </p>
+        </div>
+
+        <div
+          className="grid grid-cols-5 gap-2 w-full max-w-lg p-4 rounded-2xl"
+          style={{ background: "linear-gradient(160deg,#2A1A0F,#1C1108)", border: "1px solid #4A2E18" }}
+        >
+          {Array.from({ length: TOTAL_LEVELS }, (_, i) => i + 1).map((lv) => {
+            const isUnlocked = lv <= unlockedLevel;
+            const isDone = completed.includes(lv);
+            return (
+              <button
+                key={lv}
+                disabled={!isUnlocked}
+                onClick={() => startLevel(lv)}
+                className="aspect-square rounded-lg flex items-center justify-center text-sm font-bold transition-transform active:scale-95"
+                style={{
+                  background: isDone
+                    ? "linear-gradient(145deg,#5B7553,#3E5238)"
+                    : isUnlocked
+                    ? "linear-gradient(145deg,#C1440E,#8B2E08)"
+                    : "#2E1B10",
+                  color: isUnlocked ? "#F4EBD9" : "#5A4531",
+                  border: `1px solid ${isDone ? "#2E3D28" : isUnlocked ? "#6b1f04" : "#3a2818"}`,
+                  cursor: isUnlocked ? "pointer" : "not-allowed",
+                  opacity: isUnlocked ? 1 : 0.6,
+                }}
+              >
+                {isUnlocked ? lv : "🔒"}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          onClick={resetProgress}
+          className="mt-6 px-4 py-2 rounded-full text-xs font-medium"
+          style={{ border: "1px solid #4A2E18", color: "#8a6a48" }}
+        >
+          प्रगति रीसेट करें
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen w-full flex flex-col items-center py-8 px-4" style={pageStyle}>
+      <div className="text-center mb-5">
+        <button
+          onClick={goToLevels}
+          className="mb-2 px-3 py-1 text-xs rounded-full"
+          style={{ border: "1px solid #4A2E18", color: "#C9A97E" }}
+        >
+          ← लेवल लिस्ट
+        </button>
+        <h1
+          className="text-4xl font-bold tracking-tight"
+          style={{ color: "#F4EBD9", textShadow: "0 2px 0 #6b3a1a" }}
+        >
+          लेवल {level}
+        </h1>
+      </div>
+
+      <div className="flex gap-3 mb-6">
+        <div className="px-4 py-2 rounded-xl text-center min-w-[84px]" style={{ background: "#2E1B10", border: "1px solid #4A2E18" }}>
+          <div className="text-[10px] uppercase tracking-widest" style={{ color: "#A87C4F" }}>चालें</div>
+          <div className="text-xl font-bold" style={{ color: "#F4EBD9" }}>{moves}</div>
+        </div>
+        <div className="px-4 py-2 rounded-xl text-center min-w-[84px]" style={{ background: "#2E1B10", border: "1px solid #4A2E18" }}>
+          <div className="text-[10px] uppercase tracking-widest" style={{ color: "#A87C4F" }}>समय</div>
+          <div className="text-xl font-bold" style={{ color: "#F4EBD9" }}>{fmtTime(seconds)}</div>
+        </div>
+        <div className="px-4 py-2 rounded-xl text-center min-w-[84px]" style={{ background: "#2E1B10", border: "1px solid #4A2E18" }}>
+          <div className="text-[10px] uppercase tracking-widest" style={{ color: "#A87C4F" }}>जोड़ियां</div>
+          <div className="text-xl font-bold" style={{ color: "#F4EBD9" }}>{matched.length / 2}/{totalCards / 2}</div>
+        </div>
+      </div>
+
+      <div
+        className="grid gap-3 p-4 rounded-2xl w-full"
+        style={{
+          gridTemplateColumns: `repeat(${columns}, minmax(0,1fr))`,
+          maxWidth: 640,
+          background: "linear-gradient(160deg,#2A1A0F,#1C1108)",
+          border: "1px solid #4A2E18",
+          boxShadow: "inset 0 0 40px rgba(0,0,0,0.4)",
+        }}
+      >
+        {deck.map((card, idx) => {
+          const isUp = flipped.includes(idx) || matched.includes(idx);
+          const isMatched = matched.includes(idx);
+          return (
+            <button
+              key={card.key}
+              onClick={() => handleFlip(idx)}
+              className="relative w-full aspect-square rounded-xl focus:outline-none focus-visible:ring-2"
+              style={{ perspective: "600px", ringColor: "#D4A017" }}
+              aria-label={isUp ? card.name : "छिपा हुआ मसाला"}
+            >
+              <div
+                className="absolute inset-0 rounded-xl transition-transform duration-300"
+                style={{ transformStyle: "preserve-3d", transform: isUp ? "rotateY(180deg)" : "rotateY(0deg)" }}
+              >
+                <div
+                  className="absolute inset-0 rounded-xl flex items-center justify-center text-2xl"
+                  style={{
+                    backfaceVisibility: "hidden",
+                    background: "linear-gradient(145deg,#C1440E,#8B2E08)",
+                    border: "1px solid #6b1f04",
+                    boxShadow: "0 3px 0 #5a1a04",
+                  }}
+                >
+                  <span style={{ color: "#F4A97E", opacity: 0.85 }}>❁</span>
+                </div>
+                <div
+                  className="absolute inset-0 rounded-xl flex flex-col items-center justify-center gap-0.5"
+                  style={{
+                    backfaceVisibility: "hidden",
+                    transform: "rotateY(180deg)",
+                    background: isMatched ? "linear-gradient(145deg,#5B7553,#3E5238)" : "linear-gradient(145deg,#F4EBD9,#E3D3B0)",
+                    border: `1px solid ${isMatched ? "#2E3D28" : "#C9A97E"}`,
+                  }}
+                >
+                  <span className="text-2xl">{card.emoji}</span>
+                  <span className="text-[9px] font-semibold" style={{ color: isMatched ? "#F4EBD9" : "#5A3A1A" }}>
+                    {card.name}
+                  </span>
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {won && (
+        <div className="mt-6 text-center">
+          <div className="text-2xl font-bold mb-1" style={{ color: "#D4A017" }}>
+            🎉 लेवल {level} पूरा!
+          </div>
+          <div className="text-sm mb-3" style={{ color: "#C9A97E" }}>
+            {moves} चालों में, {fmtTime(seconds)} में
+          </div>
+          <div className="flex gap-3 justify-center">
+            <button
+              onClick={replayLevel}
+              className="px-5 py-2 rounded-full font-semibold text-sm"
+              style={{ border: "1px solid #4A2E18", color: "#C9A97E" }}
+            >
+              फिर से खेलें
+            </button>
+            {level < TOTAL_LEVELS && (
+              <button
+                onClick={() => startLevel(level + 1)}
+                className="px-5 py-2 rounded-full font-semibold text-sm"
+                style={{ background: "#C1440E", color: "#F4EBD9" }}
+              >
+                अगला लेवल →
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!won && (
+        <button
+          onClick={replayLevel}
+          className="mt-6 px-5 py-2 rounded-full text-sm font-medium"
+          style={{ border: "1px solid #4A2E18", color: "#C9A97E" }}
+        >
+          रीस्टार्ट
+        </button>
+      )}
+    </div>
+  );
+}
